@@ -13,12 +13,22 @@ MIN_24H_VOLUME_USD=300000
 # Volumen mínimo en USD operado en la ÚLTIMA HORA (liquidez real ahora mismo)
 MIN_LIQUIDITY_USD=25000
 
-# ================== FILTROS v2.0 ==================
+# ================== FILTROS v2.0 / v2.1 ==================
 # Funding máximo en % (0.05 = 0.05%). Por encima se penaliza el score
 MAX_FUNDING_RATE=0.05
 # Cambio de OI (%) que cuenta como "entran posiciones nuevas"
 MIN_OI_CHANGE_PCT=5.0
 MIN_SCORE_CONVICTION=60.0
+
+# ================== MEAN-REVERSION / POST-DUMP (patrón TAIKO) ==================
+# Activa el bonus por caída fuerte reciente + consolidación + OI + funding negativo
+ENABLE_MEAN_REVERSION=true
+# Caída mínima (%) desde el máximo de las últimas N horas para considerar "dump"
+MIN_DRAWDOWN_PCT=20.0
+# Ventana en horas para medir el máximo reciente (drawdown)
+DRAWDOWN_LOOKBACK_HOURS=72
+# Puntos máximos que puede sumar el setup mean-reversion / short-squeeze
+MEAN_REVERSION_BONUS=18.0
 
 # ================== FEATURES ==================
 ENABLE_OI_ANALYSIS=true
