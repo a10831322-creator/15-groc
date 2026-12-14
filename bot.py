@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-BingX Pump Detection Bot v2.1 (Mean-Reversion / Post-Dump)
+BingX Pump Detection Bot v2.2
 Detecta pumps tempranos en BingX Perpetual Futures y envía señales a Telegram.
 
 Análisis multi-factor:
 - Klines reales de 5m (cambio 5m/15m/30m/1h, aceleración, continuidad)
 - Confirmación multi-timeframe con klines de 1h
-- Open Interest (¿entran posiciones nuevas?)
-- Funding rate (penaliza funding extremo -> riesgo de reversión; bonifica negativo)
-- Fases del pump (inicio / aceleración / agotamiento / POST_DUMP)
-- Mean-reversion / Post-dump (patrón TAIKO):
-    caída fuerte reciente + consolidación + OI subiendo + funding negativo
+- Open Interest (posiciones nuevas)
+- Funding rate (penaliza extremo; bonifica negativo)
+- % desde mínimo 24h (estilo PumpGlass) + filtro de extensión
+- Mean-reversion / Post-dump (patrón TAIKO): drawdown + consolidación
+- Fases: Inicio / Aceleración / Agotamiento / POST_DUMP
 - Score de convicción 0-100
 
 Diseñado para Railway / cualquier contenedor.
@@ -88,21 +88,24 @@ ENABLE_OI_ANALYSIS = env_bool("ENABLE_OI_ANALYSIS", True)
 ENABLE_FUNDING_FILTER = env_bool("ENABLE_FUNDING_FILTER", True)
 ENABLE_MULTI_TF = env_bool("ENABLE_MULTI_TF", True)
 
-# Mean-reversion / Post-dump (investigación patrón TAIKO)
+# Mean-reversion / Post-dump (patrón TAIKO) + PumpGlass-style from 24h low
 ENABLE_MEAN_REVERSION = env_bool("ENABLE_MEAN_REVERSION", True)
-MIN_DRAWDOWN_PCT = env_float("MIN_DRAWDOWN_PCT", 20.0)          # caída mínima desde máximo reciente
-DRAWDOWN_LOOKBACK_HOURS = env_int("DRAWDOWN_LOOKBACK_HOURS", 72) # ventana para medir el dump (horas)
-MEAN_REVERSION_BONUS = env_float("MEAN_REVERSION_BONUS", 18.0)  # puntos extra si cumple patrón post-dump
+MIN_DRAWDOWN_PCT = env_float("MIN_DRAWDOWN_PCT", 20.0)           # caída mínima desde máximo reciente
+DRAWDOWN_LOOKBACK_HOURS = env_int("DRAWDOWN_LOOKBACK_HOURS", 72) # ventana para medir el dump
+MEAN_REVERSION_BONUS = env_float("MEAN_REVERSION_BONUS", 18.0)   # puntos máx. bonus post-dump
+# Bonus por subida fuerte y fresca desde el mínimo de 24h (estilo PumpGlass)
+FROM_LOW_24H_BONUS = env_float("FROM_LOW_24H_BONUS", 12.0)
+MIN_FROM_LOW_24H_PCT = env_float("MIN_FROM_LOW_24H_PCT", 8.0)    # % mínimo desde low 24h para contar
 
 # Rendimiento / límites de API
-MAX_CANDIDATES_PER_SCAN = env_int("MAX_CANDIDATES_PER_SCAN", 30)  # monedas analizadas a fondo por escaneo
-API_CONCURRENCY = env_int("API_CONCURRENCY", 5)                   # peticiones simultáneas
-PRESCREEN_FACTOR = env_float("PRESCREEN_FACTOR", 0.5)             # pre-filtro: % del umbral 24h/5m
-OI_WINDOW_MINUTES = env_int("OI_WINDOW_MINUTES", 60)              # ventana para medir el cambio de OI
+MAX_CANDIDATES_PER_SCAN = env_int("MAX_CANDIDATES_PER_SCAN", 30)
+API_CONCURRENCY = env_int("API_CONCURRENCY", 5)
+PRESCREEN_FACTOR = env_float("PRESCREEN_FACTOR", 0.5)
+OI_WINDOW_MINUTES = env_int("OI_WINDOW_MINUTES", 60)
 
-PRICE_HISTORY_SECONDS = 15 * 60   # historial de precios en memoria
-OI_MIN_SAMPLE_AGE = 60            # segundos mínimos entre la muestra base de OI y la actual
-MTF_BONUS = 5                     # puntos máx. de la confirmación multi-timeframe
+PRICE_HISTORY_SECONDS = 15 * 60
+OI_MIN_SAMPLE_AGE = 60
+MTF_BONUS = 5
 
 EXCLUDE_SYMBOLS = {"USDC/USDT", "USDT/USDT", "BUSD/USDT", "TUSD/USDT", "DAI/USDT", "FDUSD/USDT"}
 
@@ -319,7 +322,12 @@ def analyze_klines(klines: List) -> Dict[str, Any]:
 
 
 def analyze_1h(klines: List) -> Dict[str, Any]:
-    """Confirmación multi-timeframe + detección de drawdown reciente (patrón post-dump)."""
+    """
+    Confirmación multi-timeframe + métricas de estructura:
+    - Drawdown desde máximo reciente (mean-reversion / post-dump)
+    - % subido desde el mínimo de las últimas 24h (estilo PumpGlass)
+    - Consolidación post-dump
+    """
     klines = _clean_klines(klines)
     if len(klines) < 4:
         return {"valid": False}
@@ -329,19 +337,26 @@ def analyze_1h(klines: List) -> Dict[str, Any]:
     cur = klines[-1]
     current_price = float(cur[4])
 
-    # Drawdown desde el máximo de las últimas N horas (1 vela = 1h)
+    # --- Drawdown desde máximo de lookback ---
     lookback = min(len(klines), max(6, DRAWDOWN_LOOKBACK_HOURS))
     recent = klines[-lookback:]
     highs = [float(k[2]) for k in recent]
     max_high = max(highs) if highs else current_price
     drawdown_pct = ((max_high - current_price) / max_high * 100) if max_high > 0 else 0.0
 
-    # ¿Está consolidando? (rango estrecho en las últimas 12-24h después de haber caído)
+    # Consolidación: rango estrecho tras caída
     consolidating = False
     if len(recent) >= 12 and drawdown_pct >= MIN_DRAWDOWN_PCT * 0.7:
         last_12_closes = [float(k[4]) for k in recent[-12:]]
         range_pct = (max(last_12_closes) - min(last_12_closes)) / current_price * 100 if current_price > 0 else 100
-        consolidating = range_pct < 12.0  # rango < 12% en ~12h = consolidación
+        consolidating = range_pct < 12.0
+
+    # --- % desde mínimo de 24h (estilo PumpGlass) ---
+    # Usamos las últimas 24 velas de 1h
+    window_24h = klines[-min(len(klines), 24):]
+    lows_24h = [float(k[3]) for k in window_24h]
+    low_24h = min(lows_24h) if lows_24h else current_price
+    from_low_24h_pct = ((current_price - low_24h) / low_24h * 100) if low_24h > 0 else 0.0
 
     return {
         "valid": True,
@@ -350,6 +365,8 @@ def analyze_1h(klines: List) -> Dict[str, Any]:
         "drawdown_pct": drawdown_pct,
         "consolidating": consolidating,
         "max_high": max_high,
+        "from_low_24h_pct": from_low_24h_pct,
+        "low_24h": low_24h,
     }
 
 
@@ -361,8 +378,11 @@ def calculate_conviction_score(
     tf1h: Optional[Dict[str, Any]] = None,
 ) -> Tuple[float, List[str]]:
     """
-    Score bruto (sin recortar a 0-100). Incluye bonus de mean-reversion / post-dump
-    (investigación patrón TAIKO: caída fuerte + consolidación + OI + funding negativo).
+    Score 0-100. Incluye:
+    - Momentum clásico (precio, volumen, aceleración)
+    - OI + Funding
+    - Mean-reversion / Post-dump (TAIKO)
+    - % desde mínimo 24h (estilo PumpGlass)
     """
     score = 0.0
     reasons: List[str] = []
@@ -424,7 +444,7 @@ def calculate_conviction_score(
             score -= 5
             reasons.append(f"OI {oi_change_pct:.1f}% (cerrando posiciones)")
 
-    # 5. Funding rate (penaliza si es extremo, bonifica si es negativo)
+    # 5. Funding rate
     funding_pct = None
     if funding_rate is not None:
         funding_pct = funding_rate * 100
@@ -466,53 +486,73 @@ def calculate_conviction_score(
         score += 3
         reasons.append(f"Continuidad {ka['continuity'] * 100:.0f}%")
 
-    # 9. Vela de agotamiento (penalización)
+    # 9. Vela de agotamiento
     if ka["exhaustion_candle"]:
         score -= 8
         reasons.append("Vela de agotamiento detectada ⚠️")
 
-    # 10. Liquidez alta (bonus)
+    # 10. Liquidez alta
     if quote_volume >= 1_000_000:
         score += 5
         reasons.append(f"Liquidez alta (${quote_volume / 1_000_000:.1f}M)")
 
-    # 11. MEAN-REVERSION / POST-DUMP (investigación patrón TAIKO)
-    #    Caída fuerte reciente + consolidación o inicio de rebote + OI subiendo + funding negativo
-    if ENABLE_MEAN_REVERSION and tf1h and tf1h.get("valid"):
+    # 11. % desde mínimo 24h (estilo PumpGlass) + Mean-reversion
+    if tf1h and tf1h.get("valid"):
+        from_low = tf1h.get("from_low_24h_pct", 0.0)
         dd = tf1h.get("drawdown_pct", 0.0)
         consolidating = tf1h.get("consolidating", False)
-        short_term_up = max(c5, c15, c1h) > 0.5  # ya hay algo de fuerza alcista
+        short_term_up = max(c5, c15, c1h) > 0.5
 
-        mr_points = 0.0
-        mr_reasons = []
+        # --- Bonus desde mínimo 24h (PumpGlass) ---
+        if from_low >= MIN_FROM_LOW_24H_PCT * 2.5:
+            pts = min(12.0, FROM_LOW_24H_BONUS)
+            score += pts
+            reasons.append(f"Desde low 24h +{from_low:.1f}% (fuerte) (+{pts:.0f})")
+        elif from_low >= MIN_FROM_LOW_24H_PCT * 1.5:
+            pts = min(8.0, FROM_LOW_24H_BONUS * 0.7)
+            score += pts
+            reasons.append(f"Desde low 24h +{from_low:.1f}% (+{pts:.0f})")
+        elif from_low >= MIN_FROM_LOW_24H_PCT:
+            pts = min(5.0, FROM_LOW_24H_BONUS * 0.4)
+            score += pts
+            reasons.append(f"Desde low 24h +{from_low:.1f}% (+{pts:.0f})")
 
-        if dd >= MIN_DRAWDOWN_PCT:
-            mr_points += 8
-            mr_reasons.append(f"Drawdown reciente -{dd:.1f}% (desde máximo {DRAWDOWN_LOOKBACK_HOURS}h)")
-        elif dd >= MIN_DRAWDOWN_PCT * 0.7:
-            mr_points += 4
-            mr_reasons.append(f"Drawdown moderado -{dd:.1f}%")
+        # Penalizar si ya está muy extendido desde el low (llega tarde)
+        if from_low >= 70:
+            score -= 10
+            reasons.append(f"Ya muy extendido desde low 24h (+{from_low:.0f}%) ⚠️")
 
-        if consolidating and dd >= MIN_DRAWDOWN_PCT * 0.6:
-            mr_points += 5
-            mr_reasons.append("Consolidación post-dump")
+        # --- Mean-reversion / Post-dump (TAIKO) ---
+        if ENABLE_MEAN_REVERSION:
+            mr_points = 0.0
+            mr_reasons: List[str] = []
 
-        if short_term_up and dd >= MIN_DRAWDOWN_PCT * 0.6:
-            mr_points += 3
-            mr_reasons.append("Inicio de rebote desde zona baja")
+            if dd >= MIN_DRAWDOWN_PCT:
+                mr_points += 8
+                mr_reasons.append(f"Drawdown reciente -{dd:.1f}%")
+            elif dd >= MIN_DRAWDOWN_PCT * 0.7:
+                mr_points += 4
+                mr_reasons.append(f"Drawdown moderado -{dd:.1f}%")
 
-        # Bonus extra si además hay OI subiendo + funding negativo (setup de short squeeze)
-        if (oi_change_pct is not None and oi_change_pct >= MIN_OI_CHANGE_PCT and
-                funding_pct is not None and funding_pct < -0.005 and dd >= MIN_DRAWDOWN_PCT * 0.7):
-            mr_points += 6
-            mr_reasons.append("Short-squeeze setup (OI↑ + funding negativo)")
+            if consolidating and dd >= MIN_DRAWDOWN_PCT * 0.6:
+                mr_points += 5
+                mr_reasons.append("Consolidación post-dump")
 
-        if mr_points > 0:
-            # Cap al bonus configurado
-            bonus = min(mr_points, MEAN_REVERSION_BONUS)
-            score += bonus
-            reasons.append(f"📉 Mean-reversion / Post-dump (+{bonus:.0f})")
-            reasons.extend(mr_reasons)
+            if short_term_up and dd >= MIN_DRAWDOWN_PCT * 0.6:
+                mr_points += 3
+                mr_reasons.append("Inicio de rebote desde zona baja")
+
+            if (oi_change_pct is not None and oi_change_pct >= MIN_OI_CHANGE_PCT
+                    and funding_pct is not None and funding_pct < -0.005
+                    and dd >= MIN_DRAWDOWN_PCT * 0.7):
+                mr_points += 6
+                mr_reasons.append("Short-squeeze setup (OI↑ + funding neg)")
+
+            if mr_points > 0:
+                bonus = min(mr_points, MEAN_REVERSION_BONUS)
+                score += bonus
+                reasons.append(f"📉 Mean-reversion / Post-dump (+{bonus:.0f})")
+                reasons.extend(mr_reasons)
 
     return score, reasons
 
@@ -581,27 +621,23 @@ async def detect_pump(
             async with semaphore:
                 funding_rate = await fetch_funding_rate(exchange, symbol)
 
-        # Etapa 4: klines 1h (multi-TF + mean-reversion / drawdown)
-        # Se pide si multi-TF o mean-reversion están activos, para poder aplicar el bonus post-dump.
+        # Etapa 4: klines 1h → multi-TF + drawdown + % desde low 24h
         tf1h: Dict[str, Any] = {"valid": False}
         need_1h = ENABLE_MULTI_TF or ENABLE_MEAN_REVERSION
         if need_1h:
             async with semaphore:
-                # Más velas si queremos medir drawdown de varios días
                 limit_1h = max(24, DRAWDOWN_LOOKBACK_HOURS + 6) if ENABLE_MEAN_REVERSION else 24
                 klines_1h = await fetch_klines(exchange, symbol, "1h", limit_1h)
             tf1h = analyze_1h(klines_1h)
 
-        # Score (incluye bonus mean-reversion si aplica)
         score, reasons = calculate_conviction_score(
             ticker, ka, oi_change_pct, funding_rate, tf1h=tf1h
         )
 
-        # Ajuste multi-timeframe clásico
         if ENABLE_MULTI_TF and tf1h.get("valid"):
             score = apply_multi_tf(score, reasons, ka, tf1h)
 
-        # Si hay drawdown fuerte, etiquetar la fase como POST_DUMP cuando tenga sentido
+        # Etiquetar fase POST_DUMP si aplica
         phase = ka["phase"]
         if (ENABLE_MEAN_REVERSION and tf1h.get("valid")
                 and tf1h.get("drawdown_pct", 0) >= MIN_DRAWDOWN_PCT
@@ -628,6 +664,7 @@ async def detect_pump(
             "reasons": reasons,
             "phase": phase,
             "drawdown_pct": tf1h.get("drawdown_pct") if tf1h.get("valid") else None,
+            "from_low_24h_pct": tf1h.get("from_low_24h_pct") if tf1h.get("valid") else None,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     except Exception as e:
@@ -671,6 +708,8 @@ def format_alert(signal: Dict) -> str:
         text += f"*📈 Open Interest:* `{signal['oi_change_pct']:+.2f}%`\n"
     if signal.get("funding_rate") is not None:
         text += f"*💸 Funding Rate:* `{signal['funding_rate'] * 100:+.4f}%`\n"
+    if signal.get("from_low_24h_pct") is not None:
+        text += f"*🟢 Desde low 24h:* `+{signal['from_low_24h_pct']:.1f}%`\n"
     if signal.get("drawdown_pct") is not None and signal["drawdown_pct"] >= 10:
         text += f"*📉 Drawdown reciente:* `-{signal['drawdown_pct']:.1f}%`\n"
 
@@ -786,7 +825,7 @@ async def main():
     exchange = await create_exchange()
     semaphore = asyncio.Semaphore(max(1, API_CONCURRENCY))
 
-    logger.info("Starting BingX Pump Detection Bot v2.1 (Mean-Reversion)...")
+    logger.info("Starting BingX Pump Detection Bot v2.2...")
     logger.info(
         f"Thresholds -> 24h: {MIN_PRICE_CHANGE_24H}% | 5m: {MIN_PRICE_CHANGE_5M}% | "
         f"1h: {MIN_PRICE_CHANGE_1H}% | Vol x{VOLUME_SPIKE_MULTIPLIER} | Min score: {MIN_SCORE_CONVICTION}"
@@ -797,20 +836,21 @@ async def main():
     )
     if ENABLE_MEAN_REVERSION:
         logger.info(
-            f"Mean-Reversion -> Min drawdown: {MIN_DRAWDOWN_PCT}% | "
-            f"Lookback: {DRAWDOWN_LOOKBACK_HOURS}h | Bonus máx: {MEAN_REVERSION_BONUS}"
+            f"Mean-Reversion -> Min DD: {MIN_DRAWDOWN_PCT}% | Lookback: {DRAWDOWN_LOOKBACK_HOURS}h | "
+            f"From-low-24h bonus max: {FROM_LOW_24H_BONUS}"
         )
 
     start_text = (
-        "🤖 *BingX Pump Bot v2.1* started!\n\n"
+        "🤖 *BingX Pump Bot v2.2* started!\n\n"
         "📊 *Features enabled:*\n"
         f"  • Open Interest Analysis: {'✅' if ENABLE_OI_ANALYSIS else '❌'}\n"
         f"  • Funding Rate Filter: {'✅' if ENABLE_FUNDING_FILTER else '❌'}\n"
         f"  • Multi-Timeframe (1h): {'✅' if ENABLE_MULTI_TF else '❌'}\n"
         f"  • Mean-Reversion / Post-Dump: {'✅' if ENABLE_MEAN_REVERSION else '❌'}\n"
+        f"  • % desde low 24h (PumpGlass style): ✅\n"
         f"  • Min Conviction Score: {MIN_SCORE_CONVICTION:.0f}/100\n"
         f"  • Scan Interval: {SCAN_INTERVAL_SECONDS}s\n\n"
-        "Patrón TAIKO activo: caída fuerte + consolidación + OI↑ + funding negativo.\n"
+        "Estrategia: momentum fresco + post-dump (TAIKO) + desde mínimo 24h.\n"
         "Monitoring perpetual futures..."
     )
     if not await send_message_safe(bot, start_text):

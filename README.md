@@ -1,8 +1,8 @@
-# 🚀 BingX Pump Detection Bot v2.1
+# 🚀 BingX Pump Detection Bot v2.0
 
 Bot que detecta pumps en **BingX Perpetual Futures** con análisis multi-factor y un **score de convicción 0-100**, y envía las señales a **Telegram**. Diseñado para desplegarse en **Railway**.
 
-## 🆕 Novedades v2.1 (Mean-Reversion)
+## 🆕 Novedades v2.0
 
 - ✅ **Klines reales** (5m) en lugar de comparar snapshots: cambio 5m / 15m / 30m / 1h exactos
 - ✅ **Open Interest**: detecta si el pump viene de posiciones nuevas
@@ -14,8 +14,6 @@ Bot que detecta pumps en **BingX Perpetual Futures** con análisis multi-factor 
 - ✅ **Confirmación multi-timeframe** con velas de 1h
 - ✅ **Score de convicción** 0-100 con tipo de señal
 - ✅ **Pre-filtro barato**: solo analiza a fondo las monedas "calientes", para no saturar la API de BingX
-- ✅ **Mean-Reversion / Post-Dump (patrón TAIKO)**: detecta caídas fuertes recientes + consolidación + OI subiendo + funding negativo y suma bonus de convicción
-- ✅ Fase nueva `POST_DUMP` cuando el movimiento nace desde un dump reciente
 - ✅ Todos los umbrales son configurables por variables de entorno
 
 ## ⚙️ Cómo funciona
@@ -51,29 +49,6 @@ El resultado se limita a 0-100. Los tramos de puntos escalan con tus umbrales (`
 | 🚀 `HIGH_CONVICTION` | 70-79 |
 | ⚡ `MEDIUM_CONVICTION` | 60-69 |
 | 📊 `LOW_CONVICTION` | < 60 (solo se envía si bajas `MIN_SCORE_CONVICTION`) |
-
-
-## 📉 Mean-Reversion / Post-Dump (patrón TAIKO)
-
-El bot incorpora la investigación de los pumps más fuertes (ej. TAIKO):
-
-1. **Caída fuerte reciente** (drawdown ≥ `MIN_DRAWDOWN_PCT` desde el máximo de las últimas `DRAWDOWN_LOOKBACK_HOURS` horas)
-2. **Consolidación** o inicio de rebote (rango estrecho o primeras velas alcistas)
-3. **Open Interest subiendo** (entran posiciones nuevas)
-4. **Funding negativo** (shorts pagando → combustible para short-squeeze)
-
-Cuando se cumplen, el score recibe un **bonus** (hasta `MEAN_REVERSION_BONUS` puntos) y la fase puede etiquetarse como `POST_DUMP`.
-
-Esto permite capturar tanto:
-- Pumps de momentum puro (ya subiendo fuerte)
-- Rebotes desde dumps (mean-reversion / short-squeeze)
-
-| Variable | Default | Descripción |
-|----------|---------|-------------|
-| `ENABLE_MEAN_REVERSION` | true | Activa el módulo |
-| `MIN_DRAWDOWN_PCT` | 20.0 | Caída mínima (%) para considerar dump |
-| `DRAWDOWN_LOOKBACK_HOURS` | 72 | Ventana para medir el máximo reciente |
-| `MEAN_REVERSION_BONUS` | 18.0 | Puntos máximos del bonus |
 
 ## 📩 Ejemplo de alerta
 
@@ -141,10 +116,6 @@ Exchange: BingX Perpetual
 | `API_CONCURRENCY` | Peticiones simultáneas a BingX | 5 | No |
 | `PRESCREEN_FACTOR` | Pre-filtro: % del umbral 24h/5m para ser candidata | 0.5 | No |
 | `OI_WINDOW_MINUTES` | Ventana para medir el cambio de OI | 60 | No |
-| `ENABLE_MEAN_REVERSION` | Activar detección post-dump / mean-reversion | true | No |
-| `MIN_DRAWDOWN_PCT` | Caída mínima (%) desde máximo reciente | 20.0 | No |
-| `DRAWDOWN_LOOKBACK_HOURS` | Horas de lookback para el drawdown | 72 | No |
-| `MEAN_REVERSION_BONUS` | Puntos máximos del bonus mean-reversion | 18.0 | No |
 
 ## 🚀 Despliegue en Railway
 
