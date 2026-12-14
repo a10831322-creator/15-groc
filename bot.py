@@ -70,12 +70,14 @@ async def fetch_markets_data(exchange: ccxt.bingx) -> Dict[str, Any]:
 
 
 def is_valid_symbol(symbol: str) -> bool:
-    if not symbol.endswith("/USDT"):
+    # En futuros perpetuos ccxt devuelve símbolos tipo "BTC/USDT:USDT"
+    pair = symbol.split(":")[0]
+    if not pair.endswith("/USDT"):
         return False
-    if symbol in EXCLUDE_SYMBOLS:
+    if pair in EXCLUDE_SYMBOLS:
         return False
     # Basic filter for weird pairs
-    base = symbol.split("/")[0]
+    base = pair.split("/")[0]
     if len(base) > 12 or any(c in base for c in ["-", "_"]):
         return False
     return True
