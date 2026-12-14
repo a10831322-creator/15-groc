@@ -1,0 +1,40 @@
+# ================== CREDENCIALES ==================
+TELEGRAM_TOKEN=
+TELEGRAM_CHAT_ID=
+BINGX_API_KEY=
+BINGX_SECRET=
+
+# ================== UMBRALES DE DETECCIÓN ==================
+MIN_PRICE_CHANGE_24H=15.0
+MIN_PRICE_CHANGE_1H=8.0
+MIN_PRICE_CHANGE_5M=3.0
+VOLUME_SPIKE_MULTIPLIER=2.5
+MIN_24H_VOLUME_USD=300000
+# Volumen mínimo en USD operado en la ÚLTIMA HORA (liquidez real ahora mismo)
+MIN_LIQUIDITY_USD=25000
+
+# ================== FILTROS v2.0 ==================
+# Funding máximo en % (0.05 = 0.05%). Por encima se penaliza el score
+MAX_FUNDING_RATE=0.05
+# Cambio de OI (%) que cuenta como "entran posiciones nuevas"
+MIN_OI_CHANGE_PCT=5.0
+MIN_SCORE_CONVICTION=60.0
+
+# ================== FEATURES ==================
+ENABLE_OI_ANALYSIS=true
+ENABLE_FUNDING_FILTER=true
+ENABLE_MULTI_TF=true
+
+# ================== EJECUCIÓN ==================
+SCAN_INTERVAL_SECONDS=90
+COOLDOWN_MINUTES=45
+
+# ================== RENDIMIENTO (opcional) ==================
+# Monedas analizadas a fondo por escaneo (el resto se descarta con un pre-filtro barato)
+MAX_CANDIDATES_PER_SCAN=30
+# Peticiones simultáneas a BingX
+API_CONCURRENCY=5
+# Pre-filtro: una moneda se analiza si supera este % del umbral 24h o 5m
+PRESCREEN_FACTOR=0.5
+# Ventana (minutos) para medir el cambio de Open Interest
+OI_WINDOW_MINUTES=60

@@ -1,221 +1,690 @@
 #!/usr/bin/env python3
 """
-BingX Pump Detection Bot
-Detects early pumps based on price change + volume spike.
-Sends signals to Telegram.
-Designed for Railway / any container hosting.
+BingX Pump Detection Bot v2.0
+Detecta pumps tempranos en BingX Perpetual Futures y envía señales a Telegram.
+
+Análisis multi-factor:
+- Klines reales de 5m (cambio 5m/15m/30m/1h, aceleración, continuidad)
+- Confirmación multi-timeframe con klines de 1h
+- Open Interest (¿entran posiciones nuevas?)
+- Funding rate (penaliza funding extremo -> riesgo de reversión)
+- Fases del pump (inicio / aceleración / agotamiento) y velas de agotamiento
+- Score de convicción 0-100
+
+Diseñado para Railway / cualquier contenedor.
 """
 
 import os
 import time
-import logging
 import asyncio
+import logging
+from collections import deque
 from datetime import datetime, timezone
-from typing import Dict, Any, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
+import numpy as np
 import ccxt.async_support as ccxt
 from telegram import Bot
 from telegram.constants import ParseMode
+from telegram.error import BadRequest, RetryAfter
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# ================== CONFIG ==================
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")  # can be group or user id
-BINGX_API_KEY = os.getenv("BINGX_API_KEY", "")      # optional for public data
-BINGX_SECRET = os.getenv("BINGX_SECRET", "")
-
-# Detection thresholds (adjust as needed)
-MIN_PRICE_CHANGE_1H = float(os.getenv("MIN_PRICE_CHANGE_1H", "8.0"))   # % in ~1h window
-MIN_PRICE_CHANGE_24H = float(os.getenv("MIN_PRICE_CHANGE_24H", "15.0")) # % in 24h
-VOLUME_SPIKE_MULTIPLIER = float(os.getenv("VOLUME_SPIKE_MULTIPLIER", "2.5"))  # vs previous
-MIN_24H_VOLUME_USD = float(os.getenv("MIN_24H_VOLUME_USD", "300000"))  # filter low liquidity
-SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", "90"))  # how often to scan
-COOLDOWN_MINUTES = int(os.getenv("COOLDOWN_MINUTES", "45"))  # don't spam same symbol
-
-# Only USDT pairs, exclude stablecoins etc.
-EXCLUDE_SYMBOLS = {"USDC/USDT", "USDT/USDT", "BUSD/USDT", "TUSD/USDT", "DAI/USDT", "FDUSD/USDT"}
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("pump-bot")
 
-# In-memory state
-previous_data: Dict[str, Dict[str, Any]] = {}
+
+# ================== HELPERS DE CONFIG ==================
+def env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning(f"Valor inválido para {name}={raw!r}, usando {default}")
+        return default
+
+
+def env_int(name: str, default: int) -> int:
+    return int(env_float(name, float(default)))
+
+
+def env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+# ================== CONFIG ==================
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+BINGX_API_KEY = os.getenv("BINGX_API_KEY", "")
+BINGX_SECRET = os.getenv("BINGX_SECRET", "")
+
+# Umbrales de detección
+MIN_PRICE_CHANGE_24H = env_float("MIN_PRICE_CHANGE_24H", 15.0)
+MIN_PRICE_CHANGE_1H = env_float("MIN_PRICE_CHANGE_1H", 8.0)
+MIN_PRICE_CHANGE_5M = env_float("MIN_PRICE_CHANGE_5M", 3.0)
+VOLUME_SPIKE_MULTIPLIER = env_float("VOLUME_SPIKE_MULTIPLIER", 2.5)
+MIN_24H_VOLUME_USD = env_float("MIN_24H_VOLUME_USD", 300000)
+MIN_LIQUIDITY_USD = env_float("MIN_LIQUIDITY_USD", 25000)   # volumen mínimo en USD operado en la última hora
+SCAN_INTERVAL_SECONDS = env_int("SCAN_INTERVAL_SECONDS", 90)
+COOLDOWN_MINUTES = env_int("COOLDOWN_MINUTES", 45)
+
+# Filtros v2.0
+MAX_FUNDING_RATE = env_float("MAX_FUNDING_RATE", 0.05)  # en % (0.05 = 0.05%)
+MIN_OI_CHANGE_PCT = env_float("MIN_OI_CHANGE_PCT", 5.0)
+MIN_SCORE_CONVICTION = env_float("MIN_SCORE_CONVICTION", 60.0)
+ENABLE_OI_ANALYSIS = env_bool("ENABLE_OI_ANALYSIS", True)
+ENABLE_FUNDING_FILTER = env_bool("ENABLE_FUNDING_FILTER", True)
+ENABLE_MULTI_TF = env_bool("ENABLE_MULTI_TF", True)
+
+# Rendimiento / límites de API
+MAX_CANDIDATES_PER_SCAN = env_int("MAX_CANDIDATES_PER_SCAN", 30)  # monedas analizadas a fondo por escaneo
+API_CONCURRENCY = env_int("API_CONCURRENCY", 5)                   # peticiones simultáneas
+PRESCREEN_FACTOR = env_float("PRESCREEN_FACTOR", 0.5)             # pre-filtro: % del umbral 24h/5m
+OI_WINDOW_MINUTES = env_int("OI_WINDOW_MINUTES", 60)              # ventana para medir el cambio de OI
+
+PRICE_HISTORY_SECONDS = 15 * 60   # historial de precios en memoria
+OI_MIN_SAMPLE_AGE = 60            # segundos mínimos entre la muestra base de OI y la actual
+MTF_BONUS = 5                     # puntos máx. de la confirmación multi-timeframe
+
+EXCLUDE_SYMBOLS = {"USDC/USDT", "USDT/USDT", "BUSD/USDT", "TUSD/USDT", "DAI/USDT", "FDUSD/USDT"}
+
+# ================== ESTADO EN MEMORIA ==================
+price_history: Dict[str, Deque[Tuple[float, float]]] = {}   # symbol -> [(ts, precio)]
+oi_history: Dict[str, Deque[Tuple[float, float]]] = {}      # symbol -> [(ts, OI)]
 last_alert_time: Dict[str, float] = {}
+signal_history: Deque[Dict[str, Any]] = deque(maxlen=1000)
+feature_state = {"oi": ENABLE_OI_ANALYSIS, "funding": ENABLE_FUNDING_FILTER}
+stats = {"api_errors": 0}
 
 
+# ================== EXCHANGE ==================
 async def create_exchange() -> ccxt.bingx:
-    exchange = ccxt.bingx({
+    return ccxt.bingx({
         "apiKey": BINGX_API_KEY or None,
         "secret": BINGX_SECRET or None,
         "enableRateLimit": True,
-        "options": {"defaultType": "swap"},  # focus on perpetual futures (more liquid pumps)
+        "timeout": 15000,
+        "options": {"defaultType": "swap"},  # perpetuos
     })
-    return exchange
 
 
 async def fetch_markets_data(exchange: ccxt.bingx) -> Dict[str, Any]:
-    """Fetch all tickers (price + volume)."""
     try:
-        tickers = await exchange.fetch_tickers()
-        return tickers
+        return await exchange.fetch_tickers()
     except Exception as e:
         logger.error(f"Error fetching tickers: {e}")
         return {}
 
 
+async def fetch_klines(exchange: ccxt.bingx, symbol: str, timeframe: str, limit: int) -> List:
+    try:
+        return await exchange.fetch_ohlcv(symbol, timeframe, limit=limit) or []
+    except Exception as e:
+        stats["api_errors"] += 1
+        logger.debug(f"Error fetching {timeframe} klines for {symbol}: {e}")
+        return []
+
+
+async def fetch_open_interest(exchange: ccxt.bingx, symbol: str) -> Optional[float]:
+    """
+    Open Interest actual. Se prefiere la cantidad de contratos (openInterestAmount)
+    al valor en USD, porque el valor en USD sube solo por el propio pump (precio)
+    aunque no entren posiciones nuevas.
+    """
+    if not feature_state["oi"]:
+        return None
+    try:
+        oi = await exchange.fetch_open_interest(symbol)
+        value = oi.get("openInterestAmount")
+        if value is None:
+            value = oi.get("openInterestValue")
+        return float(value) if value else None
+    except ccxt.NotSupported:
+        feature_state["oi"] = False
+        logger.warning("fetch_open_interest no soportado: análisis de OI desactivado")
+        return None
+    except Exception as e:
+        stats["api_errors"] += 1
+        logger.debug(f"Error fetching OI for {symbol}: {e}")
+        return None
+
+
+async def fetch_funding_rate(exchange: ccxt.bingx, symbol: str) -> Optional[float]:
+    if not feature_state["funding"]:
+        return None
+    try:
+        funding = await exchange.fetch_funding_rate(symbol)
+        rate = funding.get("fundingRate")
+        return float(rate) if rate is not None else None
+    except ccxt.NotSupported:
+        feature_state["funding"] = False
+        logger.warning("fetch_funding_rate no soportado: filtro de funding desactivado")
+        return None
+    except Exception as e:
+        stats["api_errors"] += 1
+        logger.debug(f"Error fetching funding for {symbol}: {e}")
+        return None
+
+
+async def _none() -> None:
+    return None
+
+
+# ================== UTILIDADES ==================
 def is_valid_symbol(symbol: str) -> bool:
-    # En futuros perpetuos ccxt devuelve símbolos tipo "BTC/USDT:USDT"
+    # En perpetuos ccxt devuelve símbolos tipo "BTC/USDT:USDT"
     pair = symbol.split(":")[0]
     if not pair.endswith("/USDT"):
         return False
     if pair in EXCLUDE_SYMBOLS:
         return False
-    # Basic filter for weird pairs
     base = pair.split("/")[0]
     if len(base) > 12 or any(c in base for c in ["-", "_"]):
         return False
     return True
 
 
-def calculate_signals(symbol: str, ticker: Dict, prev: Optional[Dict]) -> Optional[Dict]:
-    """
-    Detect potential pump.
-    Returns signal dict or None.
-    """
+def safe_float(value: Any) -> float:
     try:
-        last = float(ticker.get("last") or 0)
-        quote_volume = float(ticker.get("quoteVolume") or 0)  # 24h volume in USDT
-        percentage = float(ticker.get("percentage") or 0)     # 24h change %
+        return float(value) if value is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
 
-        if last <= 0 or quote_volume < MIN_24H_VOLUME_USD:
+
+def pct(new: float, old: float) -> float:
+    return (new - old) / old * 100 if old > 0 else 0.0
+
+
+def snapshot_change(hist: Deque[Tuple[float, float]], now: float, window_s: float) -> float:
+    """Cambio de precio (%) entre ahora y la muestra más antigua dentro de la ventana."""
+    if len(hist) < 2:
+        return 0.0
+    for ts, price in hist:
+        if now - ts <= window_s:
+            return pct(hist[-1][1], price)
+    return 0.0
+
+
+def prescreen_heat(pct_24h: float, snap_5m: float) -> float:
+    """Pre-filtro barato (sin llamadas a la API): qué tan 'caliente' está una moneda."""
+    h24 = pct_24h / MIN_PRICE_CHANGE_24H if MIN_PRICE_CHANGE_24H > 0 else 0.0
+    h5 = snap_5m / MIN_PRICE_CHANGE_5M if MIN_PRICE_CHANGE_5M > 0 else 0.0
+    return max(h24, h5)
+
+
+def update_oi_change(symbol: str, now: float, oi_now: float) -> Optional[float]:
+    """
+    Cambio de OI (%) frente a la muestra más antigua dentro de OI_WINDOW_MINUTES.
+    La primera vez que se ve una moneda no hay base -> None.
+    """
+    hist = oi_history.setdefault(symbol, deque())
+    window = OI_WINDOW_MINUTES * 60
+    while hist and now - hist[0][0] > window:
+        hist.popleft()
+
+    change = None
+    if hist and hist[0][1] > 0 and now - hist[0][0] >= OI_MIN_SAMPLE_AGE:
+        change = pct(oi_now, hist[0][1])
+    hist.append((now, oi_now))
+    return change
+
+
+# ================== ANÁLISIS ==================
+def _clean_klines(klines: List) -> List:
+    return [k for k in klines if k and len(k) >= 6 and all(v is not None for v in k[1:6])]
+
+
+def analyze_klines(klines: List) -> Dict[str, Any]:
+    """Analiza klines de 5m: cambios, aceleración, volumen, fase, agotamiento, continuidad."""
+    klines = _clean_klines(klines)
+    if len(klines) < 14:
+        return {"valid": False}
+
+    opens = np.array([float(k[1]) for k in klines])
+    highs = np.array([float(k[2]) for k in klines])
+    closes = np.array([float(k[4]) for k in klines])
+    volumes = np.array([float(k[5]) for k in klines])
+
+    # 1. Cambios de precio (cada vela = 5m)
+    change_5m = pct(closes[-1], closes[-2])
+    change_15m = pct(closes[-1], closes[-4])
+    change_30m = pct(closes[-1], closes[-7])
+    change_1h = pct(closes[-1], closes[-13])
+
+    # 2. Aceleración: retorno medio de las últimas 3 velas vs las 3 anteriores
+    rets = np.diff(closes[-10:]) / closes[-10:-1]
+    acceleration = float(np.mean(rets[-3:]) - np.mean(rets[-6:-3]))
+
+    # 3. Volumen relativo: mejor de las 2 últimas velas (la actual está incompleta)
+    #    frente a la mediana histórica (la mediana no se distorsiona con picos)
+    baseline = float(np.median(volumes[:-3]))
+    if baseline <= 0:
+        baseline = float(np.mean(volumes[:-3]))
+    recent_volume = float(max(volumes[-2], volumes[-1]))
+    volume_ratio = recent_volume / baseline if baseline > 0 else 1.0
+
+    # 4. Fase del pump
+    price_trend = pct(closes[-1], closes[-5])
+    if price_trend > 2 and volume_ratio > 2:
+        phase = "ACCELERATION"
+    elif price_trend > 0.5 and volume_ratio > 1.5:
+        phase = "INITIATION"
+    elif price_trend < 0.5 and volume_ratio > 3:
+        phase = "EXHAUSTION"
+    else:
+        phase = "UNKNOWN"
+
+    # 5. Vela de agotamiento: mecha superior larga (con mínimo para ignorar dojis)
+    body = abs(closes[-1] - opens[-1])
+    upper_wick = highs[-1] - max(opens[-1], closes[-1])
+    exhaustion_candle = bool(upper_wick > max(body * 2, closes[-1] * 0.002))
+
+    # 6. Continuidad: % de velas alcistas en las últimas 10
+    continuity = float(np.sum(closes[-10:] > opens[-10:])) / 10
+
+    # 7. Liquidez real: volumen en USD de la última hora (12 velas de 5m)
+    usd_volume_1h = float(np.sum(volumes[-12:] * closes[-12:]))
+
+    return {
+        "valid": True,
+        "change_5m": change_5m,
+        "change_15m": change_15m,
+        "change_30m": change_30m,
+        "change_1h": change_1h,
+        "acceleration": acceleration,
+        "volume_ratio": volume_ratio,
+        "phase": phase,
+        "exhaustion_candle": exhaustion_candle,
+        "continuity": continuity,
+        "usd_volume_1h": usd_volume_1h,
+    }
+
+
+def analyze_1h(klines: List) -> Dict[str, Any]:
+    """Confirmación multi-timeframe con velas de 1h."""
+    klines = _clean_klines(klines)
+    if len(klines) < 4:
+        return {"valid": False}
+    last3 = klines[-3:]
+    greens = sum(1 for k in last3 if float(k[4]) > float(k[1]))
+    cur = klines[-1]
+    return {
+        "valid": True,
+        "current_green": float(cur[4]) > float(cur[1]),
+        "green_last3": greens,
+    }
+
+
+def calculate_conviction_score(
+    ticker: Dict,
+    ka: Dict[str, Any],
+    oi_change_pct: Optional[float],
+    funding_rate: Optional[float],
+) -> Tuple[float, List[str]]:
+    """
+    Score bruto (sin recortar a 0-100). Los tramos escalan con los umbrales de
+    configuración; con los valores por defecto coinciden con los de la v2.0 original.
+    """
+    score = 0.0
+    reasons: List[str] = []
+
+    percentage = safe_float(ticker.get("percentage"))
+    quote_volume = safe_float(ticker.get("quoteVolume"))
+
+    # 1. Cambio 24h (máx 20)
+    if percentage >= MIN_PRICE_CHANGE_24H * 5 / 3:
+        score += 20
+        reasons.append(f"24h +{percentage:.1f}% (muy fuerte)")
+    elif percentage >= MIN_PRICE_CHANGE_24H * 4 / 3:
+        score += 15
+        reasons.append(f"24h +{percentage:.1f}%")
+    elif percentage >= MIN_PRICE_CHANGE_24H:
+        score += 10
+        reasons.append(f"24h +{percentage:.1f}%")
+
+    # 2. Cambio corto plazo desde klines (máx 15)
+    c5, c15, c1h = ka["change_5m"], ka["change_15m"], ka["change_1h"]
+    if c5 >= MIN_PRICE_CHANGE_5M * 5 / 3:
+        score += 15
+        reasons.append(f"5m +{c5:.1f}% (explosivo)")
+    elif c5 >= MIN_PRICE_CHANGE_5M:
+        score += 10
+        reasons.append(f"5m +{c5:.1f}%")
+    elif max(c15, c1h) >= MIN_PRICE_CHANGE_1H:
+        score += 8
+        if c15 >= c1h:
+            reasons.append(f"15m +{c15:.1f}%")
+        else:
+            reasons.append(f"1h +{c1h:.1f}%")
+
+    # 3. Volumen (máx 15)
+    vr = ka["volume_ratio"]
+    if vr >= VOLUME_SPIKE_MULTIPLIER * 2:
+        score += 15
+        reasons.append(f"Vol x{vr:.1f} (masivo)")
+    elif vr >= VOLUME_SPIKE_MULTIPLIER * 1.2:
+        score += 12
+        reasons.append(f"Vol x{vr:.1f}")
+    elif vr >= VOLUME_SPIKE_MULTIPLIER * 0.8:
+        score += 8
+        reasons.append(f"Vol x{vr:.1f}")
+
+    # 4. Open Interest (máx 15)
+    if oi_change_pct is not None:
+        m = MIN_OI_CHANGE_PCT
+        if oi_change_pct >= m * 3:
+            score += 15
+            reasons.append(f"OI +{oi_change_pct:.1f}% (nuevas posiciones)")
+        elif oi_change_pct >= m * 2:
+            score += 12
+            reasons.append(f"OI +{oi_change_pct:.1f}%")
+        elif oi_change_pct >= m:
+            score += 8
+            reasons.append(f"OI +{oi_change_pct:.1f}%")
+        elif oi_change_pct <= -m:
+            score -= 5
+            reasons.append(f"OI {oi_change_pct:.1f}% (cerrando posiciones)")
+
+    # 5. Funding rate (penaliza si es extremo)
+    if funding_rate is not None:
+        funding_pct = funding_rate * 100
+        if funding_pct > MAX_FUNDING_RATE:
+            score -= 15
+            reasons.append(f"Funding {funding_pct:+.3f}% (⚠️ extremo, posible reversión)")
+        elif funding_pct > MAX_FUNDING_RATE * 0.6:
+            score -= 8
+            reasons.append(f"Funding {funding_pct:+.3f}% (alto)")
+        elif funding_pct < -0.01:
+            score += 5
+            reasons.append(f"Funding {funding_pct:+.3f}% (shorts pagando)")
+
+    # 6. Fase del pump (máx 10)
+    phase = ka["phase"]
+    if phase == "ACCELERATION":
+        score += 10
+        reasons.append("Fase: Aceleración 🚀")
+    elif phase == "INITIATION":
+        score += 7
+        reasons.append("Fase: Inicio")
+    elif phase == "EXHAUSTION":
+        score -= 10
+        reasons.append("Fase: Agotamiento ⚠️")
+
+    # 7. Aceleración (máx 10)
+    if ka["acceleration"] > 0.001:
+        score += 10
+        reasons.append("Aceleración positiva")
+    elif ka["acceleration"] > 0.0005:
+        score += 5
+        reasons.append("Aceleración moderada")
+
+    # 8. Continuidad (máx 5)
+    if ka["continuity"] >= 0.8:
+        score += 5
+        reasons.append(f"Continuidad {ka['continuity'] * 100:.0f}%")
+    elif ka["continuity"] >= 0.6:
+        score += 3
+        reasons.append(f"Continuidad {ka['continuity'] * 100:.0f}%")
+
+    # 9. Vela de agotamiento (penalización)
+    if ka["exhaustion_candle"]:
+        score -= 8
+        reasons.append("Vela de agotamiento detectada ⚠️")
+
+    # 10. Liquidez alta (bonus)
+    if quote_volume >= 1_000_000:
+        score += 5
+        reasons.append(f"Liquidez alta (${quote_volume / 1_000_000:.1f}M)")
+
+    return score, reasons
+
+
+def apply_multi_tf(score: float, reasons: List[str], ka: Dict[str, Any], tf1h: Dict[str, Any]) -> float:
+    """Ajusta el score (±5) según si la vela de 1h confirma el movimiento."""
+    if not tf1h.get("valid"):
+        return score
+    if tf1h["current_green"] and tf1h["green_last3"] >= 2:
+        reasons.append("Confirmación 1h alcista ✅")
+        return score + MTF_BONUS
+    if not tf1h["current_green"] and ka["change_5m"] >= MIN_PRICE_CHANGE_5M:
+        reasons.append("1h no confirma (vela roja) ⚠️")
+        return score - MTF_BONUS
+    return score
+
+
+def signal_type_for(score: float) -> str:
+    if score >= 80:
+        return "ULTRA_HIGH_CONVICTION"
+    if score >= 70:
+        return "HIGH_CONVICTION"
+    if score >= 60:
+        return "MEDIUM_CONVICTION"
+    return "LOW_CONVICTION"
+
+
+async def detect_pump(
+    exchange: ccxt.bingx,
+    symbol: str,
+    ticker: Dict,
+    semaphore: asyncio.Semaphore,
+    now: float,
+) -> Optional[Dict]:
+    """Pipeline por etapas: cada etapa solo se ejecuta si la anterior lo justifica (ahorra llamadas)."""
+    try:
+        last = safe_float(ticker.get("last"))
+        quote_volume = safe_float(ticker.get("quoteVolume"))
+        percentage = safe_float(ticker.get("percentage"))
+
+        # Etapa 1: klines 5m + Open Interest (en paralelo)
+        async with semaphore:
+            klines_5m, oi_now = await asyncio.gather(
+                fetch_klines(exchange, symbol, "5m", 50),
+                fetch_open_interest(exchange, symbol) if feature_state["oi"] else _none(),
+            )
+        ka = analyze_klines(klines_5m)
+        if not ka["valid"]:
             return None
 
-        # Approximate short-term change using previous snapshot
-        change_short = 0.0
-        volume_ratio = 1.0
-        if prev:
-            prev_price = prev.get("price", last)
-            prev_vol = prev.get("volume", quote_volume)
-            if prev_price > 0:
-                change_short = ((last - prev_price) / prev_price) * 100
-            if prev_vol > 0:
-                # Rough volume acceleration (not perfect without klines)
-                volume_ratio = quote_volume / max(prev_vol, 1)
+        oi_change_pct = update_oi_change(symbol, now, oi_now) if oi_now else None
 
-        signal = None
-        reasons = []
+        # Etapa 2: filtros duros
+        if ka["usd_volume_1h"] < MIN_LIQUIDITY_USD:
+            return None
+        if not (
+            percentage >= MIN_PRICE_CHANGE_24H
+            or ka["change_5m"] >= MIN_PRICE_CHANGE_5M
+            or max(ka["change_15m"], ka["change_1h"]) >= MIN_PRICE_CHANGE_1H
+        ):
+            return None  # sin movimiento de precio suficiente: no es un pump
 
-        # Primary: strong 24h move
-        if percentage >= MIN_PRICE_CHANGE_24H:
-            reasons.append(f"24h +{percentage:.1f}%")
-            signal = "STRONG_24H"
+        # Etapa 3: funding rate
+        funding_rate = None
+        if feature_state["funding"]:
+            async with semaphore:
+                funding_rate = await fetch_funding_rate(exchange, symbol)
 
-        # Early: short-term acceleration
-        if change_short >= MIN_PRICE_CHANGE_1H and volume_ratio >= VOLUME_SPIKE_MULTIPLIER:
-            reasons.append(f"Short-term +{change_short:.1f}% + vol x{volume_ratio:.1f}")
-            signal = "EARLY_PUMP"
+        score, reasons = calculate_conviction_score(ticker, ka, oi_change_pct, funding_rate)
 
-        # Combined high conviction
-        if percentage >= 12 and change_short >= 5 and volume_ratio >= 2.0:
-            reasons.append("Combined momentum")
-            signal = "HIGH_CONVICTION"
+        # Etapa 4: confirmación multi-timeframe (solo si aún puede llegar al mínimo)
+        if ENABLE_MULTI_TF and score + MTF_BONUS >= MIN_SCORE_CONVICTION:
+            async with semaphore:
+                klines_1h = await fetch_klines(exchange, symbol, "1h", 24)
+            score = apply_multi_tf(score, reasons, ka, analyze_1h(klines_1h))
 
-        if not signal:
+        score = max(0.0, min(100.0, score))
+        if score < MIN_SCORE_CONVICTION:
             return None
 
         return {
             "symbol": symbol,
             "price": last,
             "change_24h": percentage,
-            "change_short": change_short,
+            "change_5m": ka["change_5m"],
+            "change_15m": ka["change_15m"],
+            "change_1h": ka["change_1h"],
             "volume_24h": quote_volume,
-            "volume_ratio": volume_ratio,
-            "signal_type": signal,
+            "volume_ratio": ka["volume_ratio"],
+            "oi_change_pct": oi_change_pct,
+            "funding_rate": funding_rate,
+            "signal_type": signal_type_for(score),
+            "conviction_score": score,
             "reasons": reasons,
-            "timestamp": datetime.now(timezone.utc).isoformat()
+            "phase": ka["phase"],
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     except Exception as e:
-        logger.debug(f"Error calculating for {symbol}: {e}")
+        logger.warning(f"Error analizando {symbol}: {e}")
         return None
 
 
-async def send_telegram_alert(bot: Bot, signal: Dict):
-    """Format and send nice Telegram message."""
-    symbol = signal["symbol"].replace("/USDT", "")
-    emoji = "🚀" if signal["signal_type"] in ("STRONG_24H", "HIGH_CONVICTION") else "⚡"
+# ================== TELEGRAM ==================
+def format_alert(signal: Dict) -> str:
+    score = signal["conviction_score"]
+    pair = signal["symbol"].split(":")[0]
+
+    if score >= 80:
+        emoji = "🚀🚀"
+    elif score >= 70:
+        emoji = "🚀"
+    elif score >= 60:
+        emoji = "⚡"
+    else:
+        emoji = "📊"
+
+    filled = int(score / 10)
+    score_bar = "█" * filled + "░" * (10 - filled)
 
     text = (
-        f"{emoji} *PUMP SIGNAL* {emoji}\n\n"
-        f"*Pair:* `{signal['symbol']}`\n"
-        f"*Price:* `${signal['price']:.6g}`\n"
-        f"*24h Change:* `{signal['change_24h']:+.2f}%`\n"
-        f"*Short Change:* `{signal['change_short']:+.2f}%`\n"
-        f"*24h Volume:* `${signal['volume_24h']:,.0f}`\n"
-        f"*Vol Ratio:* `x{signal['volume_ratio']:.1f}`\n"
-        f"*Type:* `{signal['signal_type']}`\n"
-        f"*Reasons:* {', '.join(signal['reasons'])}\n\n"
-        f"_Time (UTC):_ `{signal['timestamp'][:19]}`\n"
-        f"Exchange: BingX Perpetual"
+        f"{emoji} *PUMP DETECTED* {emoji}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"*Pair:* `{pair}`\n"
+        f"*Price:* `${signal['price']:.6g}`\n\n"
+        f"*📊 Conviction Score:* `{score:.0f}/100`\n"
+        f"`{score_bar}`\n\n"
+        f"*📈 Price Changes:*\n"
+        f"  • 5m: `{signal['change_5m']:+.2f}%`\n"
+        f"  • 15m: `{signal['change_15m']:+.2f}%`\n"
+        f"  • 1h: `{signal['change_1h']:+.2f}%`\n"
+        f"  • 24h: `{signal['change_24h']:+.2f}%`\n\n"
+        f"*📊 Volume:* `${signal['volume_24h']:,.0f}` (x{signal['volume_ratio']:.1f})\n"
     )
 
-    try:
-        await bot.send_message(
-            chat_id=TELEGRAM_CHAT_ID,
-            text=text,
-            parse_mode=ParseMode.MARKDOWN,
-            disable_web_page_preview=True
-        )
-        logger.info(f"Alert sent for {symbol}")
-    except Exception as e:
-        logger.error(f"Failed to send Telegram message: {e}")
+    if signal.get("oi_change_pct") is not None:
+        text += f"*📈 Open Interest:* `{signal['oi_change_pct']:+.2f}%`\n"
+    if signal.get("funding_rate") is not None:
+        text += f"*💸 Funding Rate:* `{signal['funding_rate'] * 100:+.4f}%`\n"
+
+    text += (
+        f"\n*🎯 Phase:* `{signal['phase']}`\n"
+        f"*🏷️ Type:* `{signal['signal_type']}`\n\n"
+        f"*✅ Reasons:*\n"
+    )
+    for reason in signal["reasons"][:12]:
+        text += f"  • {reason}\n"
+
+    text += (
+        f"\n_Time (UTC):_ `{signal['timestamp'][:19]}`\n"
+        f"Exchange: BingX Perpetual\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚠️ _No es consejo financiero. Haz tu propio análisis._"
+    )
+    return text
 
 
-async def scan_and_alert(exchange: ccxt.bingx, bot: Bot):
-    global previous_data, last_alert_time
+async def send_message_safe(bot: Bot, text: str) -> bool:
+    """Envía con Markdown; si Telegram rechaza el formato, reenvía en texto plano. Reintenta ante rate limit."""
+    for attempt in range(2):
+        try:
+            try:
+                await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text, parse_mode=ParseMode.MARKDOWN)
+            except BadRequest as e:
+                logger.warning(f"Markdown rechazado ({e}); reenviando como texto plano")
+                plain = text.replace("*", "").replace("`", "")
+                await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=plain)
+            return True
+        except RetryAfter as e:
+            logger.warning(f"Telegram rate limit: esperando {e.retry_after}s")
+            await asyncio.sleep(float(e.retry_after) + 1)
+        except Exception as e:
+            logger.error(f"Failed to send Telegram message: {e}")
+            return False
+    return False
 
+
+async def send_telegram_alert(bot: Bot, signal: Dict) -> bool:
+    ok = await send_message_safe(bot, format_alert(signal))
+    if ok:
+        logger.info(f"Alert sent for {signal['symbol']} (score: {signal['conviction_score']:.0f})")
+    return ok
+
+
+# ================== ESCANEO ==================
+async def scan_and_alert(exchange: ccxt.bingx, bot: Bot, semaphore: asyncio.Semaphore):
     tickers = await fetch_markets_data(exchange)
     if not tickers:
         return
 
     now = time.time()
-    alerts_sent = 0
+    stats["api_errors"] = 0
+    markets = 0
+    candidates: List[Tuple[float, str, Dict]] = []
 
+    # Fase barata: solo tickers (sin llamadas extra). Elige qué monedas merecen análisis a fondo.
     for symbol, ticker in tickers.items():
         if not is_valid_symbol(symbol):
             continue
+        last = safe_float(ticker.get("last"))
+        if last <= 0:
+            continue
+        markets += 1
 
-        prev = previous_data.get(symbol)
-        signal = calculate_signals(symbol, ticker, prev)
+        hist = price_history.setdefault(symbol, deque())
+        hist.append((now, last))
+        while hist and now - hist[0][0] > PRICE_HISTORY_SECONDS:
+            hist.popleft()
 
-        # Update previous data
-        previous_data[symbol] = {
-            "price": float(ticker.get("last") or 0),
-            "volume": float(ticker.get("quoteVolume") or 0),
-            "timestamp": now
-        }
-
-        if not signal:
+        if safe_float(ticker.get("quoteVolume")) < MIN_24H_VOLUME_USD:
+            continue
+        if now - last_alert_time.get(symbol, 0) < COOLDOWN_MINUTES * 60:
             continue
 
-        # Cooldown check
-        last_time = last_alert_time.get(symbol, 0)
-        if now - last_time < COOLDOWN_MINUTES * 60:
-            continue
+        heat = prescreen_heat(safe_float(ticker.get("percentage")), snapshot_change(hist, now, 300))
+        if heat >= PRESCREEN_FACTOR:
+            candidates.append((heat, symbol, ticker))
 
-        await send_telegram_alert(bot, signal)
-        last_alert_time[symbol] = now
-        alerts_sent += 1
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    candidates = candidates[:MAX_CANDIDATES_PER_SCAN]
 
-        # Small delay to avoid Telegram rate limits
-        await asyncio.sleep(0.3)
+    # Fase profunda: klines + OI + funding + multi-timeframe solo para los candidatos
+    results = await asyncio.gather(
+        *(detect_pump(exchange, sym, tk, semaphore, now) for _, sym, tk in candidates),
+        return_exceptions=True,
+    )
+    signals = [r for r in results if isinstance(r, dict)]
+    signals.sort(key=lambda s: s["conviction_score"], reverse=True)
 
-    logger.info(f"Scan complete. Markets: {len(tickers)} | Alerts: {alerts_sent}")
+    alerts_sent = 0
+    for signal in signals:
+        if await send_telegram_alert(bot, signal):
+            last_alert_time[signal["symbol"]] = time.time()
+            signal_history.append(signal)
+            alerts_sent += 1
+        await asyncio.sleep(0.3)  # evita rate limits de Telegram
+
+    logger.info(
+        f"Scan complete. Markets: {markets} | Candidates: {len(candidates)} | "
+        f"Signals: {len(signals)} | Alerts: {alerts_sent} | API errors: {stats['api_errors']}"
+    )
 
 
 async def main():
@@ -225,26 +694,36 @@ async def main():
 
     bot = Bot(token=TELEGRAM_TOKEN)
     exchange = await create_exchange()
+    semaphore = asyncio.Semaphore(max(1, API_CONCURRENCY))
 
-    logger.info("Starting BingX Pump Detection Bot...")
-    logger.info(f"Thresholds → 24h: {MIN_PRICE_CHANGE_24H}% | Short: {MIN_PRICE_CHANGE_1H}% | Vol x{VOLUME_SPIKE_MULTIPLIER}")
+    logger.info("Starting BingX Pump Detection Bot v2.0...")
+    logger.info(
+        f"Thresholds -> 24h: {MIN_PRICE_CHANGE_24H}% | 5m: {MIN_PRICE_CHANGE_5M}% | "
+        f"1h: {MIN_PRICE_CHANGE_1H}% | Vol x{VOLUME_SPIKE_MULTIPLIER} | Min score: {MIN_SCORE_CONVICTION}"
+    )
+    logger.info(
+        f"Features -> OI: {ENABLE_OI_ANALYSIS} | Funding: {ENABLE_FUNDING_FILTER} | Multi-TF: {ENABLE_MULTI_TF}"
+    )
 
-    # Test Telegram
-    try:
-        await bot.send_message(
-            chat_id=TELEGRAM_CHAT_ID,
-            text="🤖 *BingX Pump Bot* started successfully!\nMonitoring perpetual futures...",
-            parse_mode=ParseMode.MARKDOWN
-        )
-    except Exception as e:
-        logger.error(f"Telegram connection failed: {e}")
+    start_text = (
+        "🤖 *BingX Pump Bot v2.0* started!\n\n"
+        "📊 *Features enabled:*\n"
+        f"  • Open Interest Analysis: {'✅' if ENABLE_OI_ANALYSIS else '❌'}\n"
+        f"  • Funding Rate Filter: {'✅' if ENABLE_FUNDING_FILTER else '❌'}\n"
+        f"  • Multi-Timeframe (1h): {'✅' if ENABLE_MULTI_TF else '❌'}\n"
+        f"  • Min Conviction Score: {MIN_SCORE_CONVICTION:.0f}/100\n"
+        f"  • Scan Interval: {SCAN_INTERVAL_SECONDS}s\n\n"
+        "Monitoring perpetual futures..."
+    )
+    if not await send_message_safe(bot, start_text):
+        logger.error("Telegram connection failed")
         await exchange.close()
         return
 
     try:
         while True:
             try:
-                await scan_and_alert(exchange, bot)
+                await scan_and_alert(exchange, bot, semaphore)
             except Exception as e:
                 logger.error(f"Scan error: {e}")
             await asyncio.sleep(SCAN_INTERVAL_SECONDS)
