@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-BingX Pump Detection Bot v2.2
+BingX Pump Detection Bot v2.3
 Detecta pumps tempranos en BingX Perpetual Futures y envía señales a Telegram.
 
 Análisis multi-factor:
@@ -83,7 +83,7 @@ COOLDOWN_MINUTES = env_int("COOLDOWN_MINUTES", 45)
 # Filtros v2.0
 MAX_FUNDING_RATE = env_float("MAX_FUNDING_RATE", 0.05)  # en % (0.05 = 0.05%)
 MIN_OI_CHANGE_PCT = env_float("MIN_OI_CHANGE_PCT", 5.0)
-MIN_SCORE_CONVICTION = env_float("MIN_SCORE_CONVICTION", 60.0)
+MIN_SCORE_CONVICTION = env_float("MIN_SCORE_CONVICTION", 45.0)
 ENABLE_OI_ANALYSIS = env_bool("ENABLE_OI_ANALYSIS", True)
 ENABLE_FUNDING_FILTER = env_bool("ENABLE_FUNDING_FILTER", True)
 ENABLE_MULTI_TF = env_bool("ENABLE_MULTI_TF", True)
@@ -102,6 +102,8 @@ MAX_CANDIDATES_PER_SCAN = env_int("MAX_CANDIDATES_PER_SCAN", 30)
 API_CONCURRENCY = env_int("API_CONCURRENCY", 5)
 PRESCREEN_FACTOR = env_float("PRESCREEN_FACTOR", 0.5)
 OI_WINDOW_MINUTES = env_int("OI_WINDOW_MINUTES", 60)
+# Latido a Telegram cada N minutos (0 = desactivado): confirma que el bot vive y qué tan cerca estuvo
+HEARTBEAT_MINUTES = env_int("HEARTBEAT_MINUTES", 60)
 
 PRICE_HISTORY_SECONDS = 15 * 60
 OI_MIN_SAMPLE_AGE = 60
@@ -116,6 +118,14 @@ last_alert_time: Dict[str, float] = {}
 signal_history: Deque[Dict[str, Any]] = deque(maxlen=1000)
 feature_state = {"oi": ENABLE_OI_ANALYSIS, "funding": ENABLE_FUNDING_FILTER}
 stats = {"api_errors": 0}
+# Diagnóstico: embudo por escaneo y monedas que casi llegan al score mínimo
+funnel: Dict[str, int] = {}
+near_misses: List[Tuple[float, str]] = []
+session: Dict[str, Any] = {"scans": 0, "alerts": 0, "best_score": 0.0, "best_symbol": "-", "last_heartbeat": time.time()}
+
+
+def bump(key: str) -> None:
+    funnel[key] = funnel.get(key, 0) + 1
 
 
 # ================== EXCHANGE ==================
@@ -601,18 +611,21 @@ async def detect_pump(
             )
         ka = analyze_klines(klines_5m)
         if not ka["valid"]:
+            bump("5_sin_klines")
             return None
 
         oi_change_pct = update_oi_change(symbol, now, oi_now) if oi_now else None
 
         # Etapa 2: filtros duros
         if ka["usd_volume_1h"] < MIN_LIQUIDITY_USD:
+            bump("6_poca_liquidez_1h")
             return None
         if not (
             percentage >= MIN_PRICE_CHANGE_24H
             or ka["change_5m"] >= MIN_PRICE_CHANGE_5M
             or max(ka["change_15m"], ka["change_1h"]) >= MIN_PRICE_CHANGE_1H
         ):
+            bump("7_sin_movimiento")
             return None  # sin movimiento de precio suficiente: no es un pump
 
         # Etapa 3: funding rate
@@ -645,8 +658,13 @@ async def detect_pump(
             phase = "POST_DUMP"
 
         score = max(0.0, min(100.0, score))
+        near_misses.append((score, symbol))
+        if score > session["best_score"]:
+            session["best_score"], session["best_symbol"] = score, symbol.split(":")[0]
         if score < MIN_SCORE_CONVICTION:
+            bump("8_score_bajo")
             return None
+        bump("9_senal")
 
         return {
             "symbol": symbol,
@@ -737,6 +755,11 @@ async def send_message_safe(bot: Bot, text: str) -> bool:
             try:
                 await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text, parse_mode=ParseMode.MARKDOWN)
             except BadRequest as e:
+                msg = str(e).lower()
+                if "parse" not in msg and "entit" not in msg:
+                    # chat no encontrado, bot expulsado, etc.: reintentar en plano no sirve
+                    logger.error(f"Telegram rechazó el mensaje ({e}). Revisa TELEGRAM_CHAT_ID y que el bot esté en el chat")
+                    return False
                 logger.warning(f"Markdown rechazado ({e}); reenviando como texto plano")
                 plain = text.replace("*", "").replace("`", "")
                 await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=plain)
@@ -758,6 +781,22 @@ async def send_telegram_alert(bot: Bot, signal: Dict) -> bool:
 
 
 # ================== ESCANEO ==================
+async def maybe_heartbeat(bot: Bot) -> None:
+    if HEARTBEAT_MINUTES <= 0:
+        return
+    now = time.time()
+    if now - session["last_heartbeat"] < HEARTBEAT_MINUTES * 60:
+        return
+    session["last_heartbeat"] = now
+    text = (
+        f"💓 *Bot activo* | escaneos: {session['scans']} | alertas: {session['alerts']}\n"
+        f"Mejor score en el periodo: {session['best_score']:.0f} ({session['best_symbol']}) "
+        f"| mínimo para alertar: {MIN_SCORE_CONVICTION:.0f}"
+    )
+    await send_message_safe(bot, text)
+    session["best_score"], session["best_symbol"] = 0.0, "-"
+
+
 async def scan_and_alert(exchange: ccxt.bingx, bot: Bot, semaphore: asyncio.Semaphore):
     tickers = await fetch_markets_data(exchange)
     if not tickers:
@@ -765,6 +804,9 @@ async def scan_and_alert(exchange: ccxt.bingx, bot: Bot, semaphore: asyncio.Sema
 
     now = time.time()
     stats["api_errors"] = 0
+    funnel.clear()
+    near_misses.clear()
+    session["scans"] += 1
     markets = 0
     candidates: List[Tuple[float, str, Dict]] = []
 
@@ -783,13 +825,17 @@ async def scan_and_alert(exchange: ccxt.bingx, bot: Bot, semaphore: asyncio.Sema
             hist.popleft()
 
         if safe_float(ticker.get("quoteVolume")) < MIN_24H_VOLUME_USD:
+            bump("1_vol24h_bajo")
             continue
         if now - last_alert_time.get(symbol, 0) < COOLDOWN_MINUTES * 60:
+            bump("2_en_cooldown")
             continue
 
         heat = prescreen_heat(safe_float(ticker.get("percentage")), snapshot_change(hist, now, 300))
         if heat >= PRESCREEN_FACTOR:
             candidates.append((heat, symbol, ticker))
+        else:
+            bump("3_sin_calor")
 
     candidates.sort(key=lambda c: c[0], reverse=True)
     candidates = candidates[:MAX_CANDIDATES_PER_SCAN]
@@ -808,12 +854,19 @@ async def scan_and_alert(exchange: ccxt.bingx, bot: Bot, semaphore: asyncio.Sema
             last_alert_time[signal["symbol"]] = time.time()
             signal_history.append(signal)
             alerts_sent += 1
+            session["alerts"] += 1
         await asyncio.sleep(0.3)  # evita rate limits de Telegram
 
     logger.info(
         f"Scan complete. Markets: {markets} | Candidates: {len(candidates)} | "
         f"Signals: {len(signals)} | Alerts: {alerts_sent} | API errors: {stats['api_errors']}"
     )
+    logger.info(f"Embudo: {dict(sorted(funnel.items()))}")
+    if near_misses:
+        top = sorted(near_misses, reverse=True)[:5]
+        logger.info(f"Más cerca del mínimo ({MIN_SCORE_CONVICTION:.0f}): "
+                    + ", ".join(f"{s.split('/')[0]} {sc:.0f}" for sc, s in top))
+    await maybe_heartbeat(bot)
 
 
 async def main():
@@ -825,7 +878,7 @@ async def main():
     exchange = await create_exchange()
     semaphore = asyncio.Semaphore(max(1, API_CONCURRENCY))
 
-    logger.info("Starting BingX Pump Detection Bot v2.2...")
+    logger.info("Starting BingX Pump Detection Bot v2.3...")
     logger.info(
         f"Thresholds -> 24h: {MIN_PRICE_CHANGE_24H}% | 5m: {MIN_PRICE_CHANGE_5M}% | "
         f"1h: {MIN_PRICE_CHANGE_1H}% | Vol x{VOLUME_SPIKE_MULTIPLIER} | Min score: {MIN_SCORE_CONVICTION}"
@@ -841,7 +894,7 @@ async def main():
         )
 
     start_text = (
-        "🤖 *BingX Pump Bot v2.2* started!\n\n"
+        "🤖 *BingX Pump Bot v2.3* started!\n\n"
         "📊 *Features enabled:*\n"
         f"  • Open Interest Analysis: {'✅' if ENABLE_OI_ANALYSIS else '❌'}\n"
         f"  • Funding Rate Filter: {'✅' if ENABLE_FUNDING_FILTER else '❌'}\n"
